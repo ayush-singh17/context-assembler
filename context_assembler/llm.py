@@ -1,12 +1,67 @@
+import json
 import os
 from collections.abc import Callable
+from http.client import HTTPException
 from itertools import count
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
 
 from .context_builder import Prompt
 
 
 class ReplyError(Exception):
     pass
+
+
+def _ollama_text(body: bytes) -> str:
+    try:
+        message = json.loads(body)["choices"][0]["message"]
+        text = message["content"]
+        if message.get("role", "assistant") != "assistant":
+            raise ReplyError("Ollama returned an unexpected message role.")
+        if not isinstance(text, str) or not text.strip():
+            raise ReplyError("Ollama returned no usable text.")
+        text.encode("utf-8")
+        return text
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError) as error:
+        raise ReplyError("Ollama returned an invalid chat response.") from error
+
+
+def _ollama_llm() -> Callable[[Prompt], str]:
+    base_url = os.getenv("CA_OLLAMA_URL", "http://localhost:11434").rstrip("/")
+    model = os.getenv("CA_MODEL", "llama3.1:8b")
+    opener = build_opener(ProxyHandler({}))
+
+    def ollama_reply(prompt: Prompt) -> str:
+        system = {"role": "system", "content": prompt["system"]}
+        payload = {
+            "model": model,
+            "messages": [system, *prompt["messages"]],
+            "stream": False,
+        }
+        if not base_url.startswith(("http://", "https://")):
+            raise ReplyError("Ollama needs an HTTP or HTTPS URL. Check CA_OLLAMA_URL.")
+        try:
+            request = Request(
+                f"{base_url}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(request, timeout=120) as response:
+                return _ollama_text(response.read())
+        except HTTPError as error:
+            raise ReplyError(
+                f"Ollama returned HTTP {error.code}. Check CA_MODEL and CA_OLLAMA_URL."
+            ) from error
+        except TimeoutError as error:
+            raise ReplyError("Ollama timed out. Try again or use a smaller model.") from error
+        except (OSError, HTTPException, ValueError) as error:
+            raise ReplyError(
+                "Cannot reach Ollama. Start it or check CA_OLLAMA_URL."
+            ) from error
+
+    return ollama_reply
 
 
 def _error_reason(error: Exception, key: str) -> str:
@@ -26,7 +81,10 @@ def _error_reason(error: Exception, key: str) -> str:
 
 
 def create_llm() -> Callable[[Prompt], str]:
-    if os.getenv("CA_LLM") == "fake":
+    mode = os.getenv("CA_LLM")
+    if mode == "ollama":
+        return _ollama_llm()
+    if mode == "fake":
         replies = count(1)
 
         def fake_reply(prompt: Prompt) -> str:
