@@ -2,10 +2,11 @@ import os
 import sys
 from pathlib import Path
 
-from .context_builder import ContextBuilder
+from .context_builder import ContextBuilder, Prompt
 from .llm import ReplyError, create_llm
+from .memory import merge_memory
 from .prompt_log import log_prompt
-from .state import load_state
+from .state import load_state, save_state
 
 
 def chat() -> None:
@@ -14,6 +15,11 @@ def chat() -> None:
     state_path = Path(os.getenv("CA_STATE_PATH", "state.json"))
     log_path = os.getenv("CA_PROMPT_LOG")
     prompt = "> " if sys.stdin.isatty() else ""
+
+    def ask(context: Prompt) -> str:
+        if log_path:
+            log_prompt(Path(log_path), context)
+        return reply(context)
 
     while True:
         try:
@@ -25,16 +31,24 @@ def chat() -> None:
         if not message.strip():
             continue
 
-        context = builder.build(message, load_state(state_path))
-        if log_path:
-            log_prompt(Path(log_path), context)
+        original = load_state(state_path)
+        state = original.strip() if original is not None else "{}"
         try:
-            answer = reply(context)
+            answer = ask(builder.build(message, state))
         except ReplyError as error:
             print(error, file=sys.stderr)
             continue
         builder.remember(message, answer)
         print(answer, flush=True)
+
+        try:
+            extraction = builder.build_extractor(state, message, answer)
+            updated = merge_memory(state, ask(extraction))
+            if updated is not None:
+                save_state(state_path, original, updated)
+        except (ReplyError, OSError, ValueError, RecursionError) as error:
+            reason = " ".join(str(error).split())
+            print(f"Warning — memory unchanged. {reason}", file=sys.stderr)
 
 
 if __name__ == "__main__":

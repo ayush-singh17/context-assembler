@@ -1,5 +1,6 @@
 .env
 state.json
+state.json.bak
 prompts.jsonl
 .venv/
 __pycache__/

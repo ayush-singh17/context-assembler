@@ -88,6 +88,8 @@ def create_llm() -> Callable[[Prompt], str]:
         replies = count(1)
 
         def fake_reply(prompt: Prompt) -> str:
+            if prompt.get("kind") == "extract":
+                return "{}"
             return f"FAKE_REPLY {next(replies)}"
 
         return fake_reply
@@ -108,7 +110,10 @@ def create_llm() -> Callable[[Prompt], str]:
     def anthropic_reply(prompt: Prompt) -> str:
         try:
             response = client.messages.create(
-                model="claude-haiku-5-5", max_tokens=1024, **prompt
+                model="claude-haiku-5-5",
+                max_tokens=1024,
+                system=prompt["system"],
+                messages=prompt["messages"],
             )
         except (anthropic.APIError, OSError) as error:
             reason = _error_reason(error, key)
