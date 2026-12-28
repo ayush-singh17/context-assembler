@@ -1,1 +1,7 @@
+.env
+state.json
+prompts.jsonl
+.venv/
+__pycache__/
+*.py[cod]
 .DS_Store
