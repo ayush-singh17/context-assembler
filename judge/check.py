@@ -1,9 +1,11 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tokenize
 from pathlib import Path
 
@@ -87,6 +89,55 @@ def run(tmp):
           code not in (0, None) and "API_KEY" in out and "Traceback" not in out, out[-400:])
 
 
+STUB = """
+import itertools
+from types import SimpleNamespace
+
+calls = itertools.count(1)
+
+
+class APIError(Exception):
+    pass
+
+
+class Anthropic:
+    def __init__(self, **kwargs):
+        self.messages = self
+
+    def create(self, **kwargs):
+        number = next(calls)
+        if number == 1:
+            raise APIError("temporary outage")
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text=f"STUB_REPLY {number}")])
+"""
+
+
+def real_use(tmp):
+    (tmp / "anthropic.py").write_text(STUB, encoding="utf-8")
+    code, out, calls = chat(["first", "second", "/exit"], tmp,
+                            extra={"CA_LLM": "real", "ANTHROPIC_API_KEY": "stub", "PYTHONPATH": str(tmp)})
+    check("a failed API call keeps the chat alive",
+          code == 0 and "STUB_REPLY 2" in out and "Traceback" not in out, out[-400:])
+    check("a failed turn is not saved to history",
+          len(calls) == 2 and [m["content"] for m in calls[1]["messages"]] == ["second"], json.dumps(calls)[-400:])
+
+    env = dict(os.environ, CA_LLM="fake", CA_STATE_PATH=str(tmp / "none.json"))
+    env.pop("CA_PROMPT_LOG", None)
+    proc = subprocess.Popen([sys.executable, "-m", "context_assembler"], cwd=ROOT, env=env, text=True,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc.stdin.write("hi\n")
+    proc.stdin.flush()
+    proc.stdout.readline()
+    time.sleep(0.3)
+    proc.send_signal(signal.SIGINT)
+    try:
+        out, err = proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    check("Ctrl-C quits without a traceback", proc.returncode in (0, 130) and "Traceback" not in err, err[-400:])
+
+
 def repo_rules():
     files = [p for p in ROOT.rglob("*") if p.is_file() and not SKIP & set(p.relative_to(ROOT).parts)]
     comments, secrets = [], []
@@ -115,6 +166,7 @@ def repo_rules():
 
 with tempfile.TemporaryDirectory() as folder:
     run(Path(folder))
+    real_use(Path(folder))
 repo_rules()
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
