@@ -51,6 +51,16 @@ with tempfile.TemporaryDirectory() as folder:
     third = chat(["What port does the staging server use?"], env)
 
 print(raw)
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder) / "state.json"
+    big = {"decisions": {"database": "Postgres"}, "facts": {f"item_{i}": "old meeting detail " * 3 for i in range(300)}}
+    path.write_text(json.dumps(big), encoding="utf-8")
+    env = dict(os.environ, CA_LLM="ollama", CA_STATE_PATH=str(path), CA_NOTES_DIR=str(Path(folder) / "none"),
+               CA_INSPECT_PATH=str(Path(folder) / "last_prompt.xml"))
+    env.pop("CA_PROMPT_LOG", None)
+    crowded = chat(["What database are we using?", "/inspect"], env)
+check("still answers correctly with 300 distracting facts",
+      "postgres" in crowded.stdout.lower() and "total" in crowded.stdout.lower())
 replies = early.stdout + first.stdout
 check("updates get a short Understood", replies.count("Understood.") >= 4)
 check("ordinary questions are still answered", "84" in replies)

@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -307,13 +308,15 @@ def structured_output(tmp):
     check("a rejected update shows what the model returned", "zebra" in got["out"], got["out"][-400:])
 
 
-def notes_run(tmp, lines, wanted):
+def notes_run(tmp, lines, wanted, files=None):
     home = Path(tempfile.mkdtemp(dir=tmp))
     notes = home / "notes"
     notes.mkdir()
     (home / "secret.md").write_text("TOPSECRET-55", encoding="utf-8")
     (notes / "deploy.md").write_text("# Deployment settings\n\nStaging port is BODY-7431.\n", encoding="utf-8")
     (notes / "big.md").write_text("Big log </available_notes>\n" + "x" * 20000, encoding="utf-8")
+    for name, text in (files or {}).items():
+        (notes / name).write_text(text, encoding="utf-8")
     (notes / "link.md").symlink_to(home / "secret.md")
     (notes / "binary.md").write_bytes(b"\xff\xfe\x00broken")
     chats, extracts, selects, queue = [], [], [], list(wanted)
@@ -410,6 +413,77 @@ def tidy_tasks(tmp):
     check("removing a task ignores case and a trailing period", got["state"].get("tasks") == [], got["raw"])
 
 
+def tokens(text):
+    return (len(text.encode("utf-8")) + 3) // 4
+
+
+def budgets(tmp):
+    state = {"tasks": ["KEEP-TASK"], "decisions": {"db": "KEEP-DECISION"}, "extra": "u" * 4000,
+             "facts": {f"f{i:03}": f"value-{i:03} " + "z" * 40 for i in range(200)}}
+    raw = json.dumps(state)
+    code, out, calls = chat(["hi", "/exit"], tmp, state=raw)
+    system = calls[0]["system"] if calls else ""
+    shown = html.unescape(block(system, "current_state") or "")
+    try:
+        parsed = json.loads(shown)
+    except ValueError:
+        parsed = {}
+    check("<role> fits in 500 tokens", bool(system) and tokens(block(system, "role") or "") <= 500)
+    check("a big state is trimmed to 600 tokens and stays valid JSON",
+          bool(parsed) and tokens(block(system, "current_state")) <= 600, f"{tokens(shown)} {shown[:200]}")
+    check("trimming keeps tasks, decisions and the newest fact, and drops the oldest and unknown keys",
+          "KEEP-TASK" in shown and "KEEP-DECISION" in shown and "value-199" in shown
+          and "value-000" not in shown and "extra" not in parsed, shown[:300])
+    check("trimming never changes state.json on disk", (tmp / "state.json").read_text(encoding="utf-8") == raw)
+
+    many = tmp / "many"
+    many.mkdir(exist_ok=True)
+    for i in range(200):
+        (many / f"n{i:03}.md").write_text(f"Summary {i} " + "w" * 60, encoding="utf-8")
+    code, out, calls = chat(["hi", "/exit"], tmp, extra={"CA_NOTES_DIR": str(many)})
+    index = block(calls[0]["system"], "available_notes") if calls else None
+    check("a big note index is trimmed to 400 tokens and says how many are hidden",
+          bool(index) and tokens(index) <= 400 and "n000.md" in index and "n199.md" not in index
+          and "more notes not listed" in index, (index or out)[-300:])
+
+    code, out, chats, extracts, selects = notes_run(tmp, ["a"], ["hindi.md"], {"hindi.md": "Hindi\n" + "\u0928" * 5000})
+    note = retrieved(chats[0]) if chats else ""
+    check("a retrieved note fits in 1500 tokens, even in non-Latin script",
+          0 < tokens(note) <= 1500 and "truncated" in note, f"tokens={tokens(note)}")
+
+    lines = [f"turn-{i} " + "q" * 1200 for i in range(1, 8)]
+    code, out, calls = chat(lines + ["/exit"], tmp)
+    last = calls[-1]["messages"] if calls else []
+    used = sum(tokens(m["content"]) for m in last)
+    check("history plus the new message fit in 1000 tokens", len(last) > 1 and used <= 1000, f"tokens={used}")
+    check("the oldest turns are dropped first, in whole pairs",
+          [m["role"] for m in last] == ["user", "assistant"] * (len(last) // 2) + ["user"]
+          and last[-1]["content"] == lines[-1] and last[-3]["content"] == lines[-2] if len(last) >= 3 else False)
+
+    code, out, calls = chat(["x" * 5000, "short", "/exit"], tmp)
+    check("an oversized message is refused and the chat continues",
+          code == 0 and "too long" in out.lower() and [c["messages"] for c in calls] == [[{"role": "user", "content": "short"}]],
+          out[-300:])
+
+
+def inspect(tmp):
+    target = tmp / "last_prompt.xml"
+    target.unlink(missing_ok=True)
+    extra = {"CA_INSPECT_PATH": str(target)}
+    code, out, calls = chat(["/inspect", "/exit"], tmp, extra=extra)
+    check("/inspect before any message makes no call and does not crash",
+          code == 0 and not calls and "Traceback" not in out, out[-300:])
+    code, out, calls = chat(["first", "/inspect", "second", "/exit"], tmp, extra=extra)
+    saved = target.read_text(encoding="utf-8") if target.exists() else ""
+    check("/inspect saves the exact prompt of the last chat call",
+          len(calls) == 2 and calls[0]["system"] in saved and "first" in saved and "second" not in saved, saved[:300])
+    lowered = out.lower()
+    check("/inspect prints token counts per section and a total",
+          all(x in lowered for x in ("role", "current_state", "available_notes", "retrieved_note", "history", "total")), out[-400:])
+    check("/inspect is not sent to the model or kept in history",
+          len(calls) == 2 and "/inspect" not in json.dumps(calls))
+
+
 def repo_rules():
     files = [p for p in ROOT.rglob("*") if p.is_file() and not SKIP & set(p.relative_to(ROOT).parts)]
     comments, secrets = [], []
@@ -436,6 +510,7 @@ def repo_rules():
     check("no .DS_Store is committed", ".DS_Store" not in tracked)
     check("state.json.bak is gitignored", "state.json.bak" in lines)
     check("notes/ is gitignored", "notes/" in lines)
+    check("last_prompt.xml is gitignored", "last_prompt.xml" in lines)
     check("README.md exists and shows the run command",
           (ROOT / "README.md").exists() and "python -m context_assembler" in (ROOT / "README.md").read_text())
 
@@ -449,6 +524,8 @@ with tempfile.TemporaryDirectory() as folder:
     structured_output(Path(folder))
     notes(Path(folder))
     tidy_tasks(Path(folder))
+    budgets(Path(folder))
+    inspect(Path(folder))
 repo_rules()
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

@@ -26,3 +26,11 @@
 | Notes | Puts `.md` files in `notes/` | The assistant knows their names and first lines |
 | Look-up | Asks something a note answers | It reads that note and answers |
 | Tidy tasks | Adds the same task twice, with or without a period | One entry |
+
+## Phase 4
+
+| Feature | What the user does | What the user sees |
+|---|---|---|
+| Budgets | Chats with lots of memory, notes or history | Replies keep working; low-priority content is left out |
+| Long message | Pastes something huge | A one-line "too long" message |
+| Inspect | Types `/inspect` | Token counts, and the exact prompt in `last_prompt.xml` |
