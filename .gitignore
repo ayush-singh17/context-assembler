@@ -7,3 +7,4 @@ prompts.jsonl
 __pycache__/
 *.py[cod]
 .DS_Store
+last_prompt.xml

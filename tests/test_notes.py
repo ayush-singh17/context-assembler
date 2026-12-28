@@ -31,12 +31,12 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(self.index.refresh(), {"public.md": "Public"})
         note.unlink()
         note.symlink_to(outside)
-        self.assertEqual(self.index.read_selection('{"note":"public.md"}'), "")
+        self.assertEqual(self.index.read_selection('{"note":"public.md"}', ("public.md",)), "")
 
     def test_summary_and_result_limits_count_characters(self):
         path = self.root / "long.md"
         header = "Reference from long.md\n"
-        text = "桃" * (4000 - len(header))
+        text = "桃" * 100 + "x" * (3900 - len(header))
         path.write_text(text, encoding="utf-8")
         self.assertEqual(self.index.refresh(), {"long.md": text[:100]})
         self.assertEqual(self.index.read_note("long.md"), header + text)
@@ -80,6 +80,7 @@ class NoteTests(unittest.TestCase):
 
     def test_selection_requires_one_exact_indexed_filename(self):
         (self.root / "a.md").write_text("Title\nBody", encoding="utf-8")
+        (self.root / "other.md").write_text("Hidden\nPrivate", encoding="utf-8")
         self.index.refresh()
         for output in (
             "garbage", "null", "{}", '{"note":null}', '{"note":true}',
@@ -88,7 +89,7 @@ class NoteTests(unittest.TestCase):
             '{"note":"../a.md"}', '{"note":"other.md"}', '[["note","a.md"]]',
         ):
             with self.subTest(output=output):
-                self.assertEqual(self.index.read_selection(output), "")
+                self.assertEqual(self.index.read_selection(output, ("a.md",)), "")
 
     def test_selector_isolated_and_failed_selection_still_logs_and_chats(self):
         note = self.root / "a&b.md"

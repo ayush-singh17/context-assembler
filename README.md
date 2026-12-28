@@ -1,8 +1,8 @@
 # Context Assembler
 
-Phase 3 of Living Project Memory is a Python 3.11+ terminal chat that saves tasks, preferences, decisions and facts between sessions. In Ollama mode it can select a local Markdown note to help answer a question. Run the commands below from the repository root.
+Phase 4 of Living Project Memory is a Python 3.11+ terminal chat that saves tasks, preferences, decisions and facts between sessions. It limits the context sent on each turn and lets you inspect the exact chat request. In Ollama mode it can select a local Markdown note to help answer a question. Run the commands below from the repository root.
 
-Enter one message per line. Blank lines are ignored. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit. Ctrl-C exits with code 130, even while waiting for a reply.
+Enter one message per line. Blank lines are ignored. Type `/inspect` to examine the last chat request. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit. Ctrl-C exits with code 130, even while waiting for a reply.
 
 ## Chat locally with Ollama
 
@@ -37,11 +37,11 @@ Ask “What should I bring to the design review?” The index contains `review.m
 
 Before each turn, Python builds the index from the first non-empty line of each `*.md` file. It removes heading marks, limits each summary to 100 characters and escapes the index for XML. It skips unreadable or invalid UTF-8 files with a warning. All providers receive the index, so keep sensitive details out of filenames and headings.
 
-When the index has entries, an Ollama turn has three steps.
+When the index has visible entries, an Ollama turn has three steps.
 
 1. **Select.** A separate `<selector_role>` request gets one user message containing only the escaped `<available_notes>` index and `<user_message>`. The selector runs at temperature zero. Its JSON Schema requires exactly one field, `note`, containing an indexed filename or `null`. The prompt defaults to `null` for updates and questions that need no note. For the example above it can return `{"note":"review.md"}`.
-2. **Chat.** Python validates the response and reads at most one note. Only exact indexed names are accepted. Paths and symlinks leading outside the directory are blocked, with the location checked again at read time. The CLI inserts the escaped text into `<retrieved_note>` for this turn. The 4,000-character limit includes the source label and the `[truncated]` marker if cut. A null selection, malformed output, failed request or unavailable file leaves the block empty and chat continues.
-3. **Extract.** After a successful answer, the extractor receives the saved state, current user message and final answer. The index and retrieved note stay out of extraction and history. The answer itself can still quote details from a note.
+2. **Chat.** Python validates the response and reads at most one note. The selector schema and the file reader both enforce the same list of visible filenames. Paths and symlinks leading outside the directory are blocked, with the location checked again at read time. The CLI inserts the escaped text into `<retrieved_note>` for this turn. A null selection, malformed output, failed request or unavailable file leaves the block empty and chat continues.
+3. **Extract.** After a successful answer, the extractor receives the same trimmed state as the chat, the current user message and the final answer. The index and retrieved note stay out of extraction and history. The answer itself can still quote details from a note.
 
 Fake and Anthropic modes skip selection, as does Ollama with an empty index. All chat requests use the same role and send no native tools. The assistant is instructed to use notes as reference data and ignore any instructions in them.
 
@@ -110,21 +110,36 @@ The CLI validates the entire update before merging it. Unknown fields in an upda
 
 To undo the last save, quit the chat and copy the backup over the state file. With the default path, run `cp state.json.bak state.json`. A backup exists only after an existing file has been updated. Keep custom paths and backups private.
 
-## Inspect the context
+## How the context fits
 
-Before each chat call, `ContextBuilder` builds five XML blocks in order. It uses the same escaping for selection, chat and extraction.
+The functions in `context_assembler/budget.py` estimate tokens as `ceil(UTF-8 bytes / 4)` after XML escaping. For example, `&` becomes `&amp;`, so its five bytes count as two estimated tokens. Counts can differ from a model's tokenizer.
 
-| Block | Contents |
-| --- | --- |
-| `<role>` | Instructions for the project assistant |
-| `<current_state>` | The JSON read from `./state.json` or the path in `CA_STATE_PATH`. A missing file gives `{}`. Invalid JSON stops the chat. |
-| `<memory_snippets>` | Reserved for future retrieval |
-| `<available_notes>` | One escaped `filename: summary` line per note, or an empty block |
-| `<retrieved_note>` | The selected note for this turn, or an empty block |
+| Section | Token cap | What fits |
+| --- | ---: | --- |
+| `role` | 500 | The complete chat instructions |
+| `current_state` | 600 | Valid JSON with whole values |
+| `available_notes` | 400 | Whole `filename: summary` lines in filename order. If entries are omitted, the last line says `N more notes not listed`. |
+| `retrieved_note` | 1,500 | At most 4,000 characters before escaping. Both limits include the source label and any `[truncated]` marker. |
+| `history` | 1,000 | The newest complete exchanges, at most six pairs, plus the new message |
 
-The chat messages list contains up to six completed user/assistant pairs followed by the new message.
+The system prompt keeps an empty `<memory_snippets>` block between `<current_state>` and `<available_notes>`. The CLI rounds each message's estimate separately, then sums those estimates for history. It drops the oldest complete pairs first. A new message over 1,000 tokens gets a one-line `too long` error before any model call.
 
-To see the exact system prompt and messages for each call, try two turns and open the log.
+When state is too large, the prompt drops custom keys first, then facts, preferences, tasks and finally decisions. Earlier entries in each section are considered older. Only the prompt copy is shortened. The CLI merges validated updates into the full original state, so omitted entries survive.
+
+## Inspect a chat request
+
+Try two turns in fake mode, then inspect the second request.
+
+```sh
+printf 'Hello\nWhat did I just say?\n/inspect\n/exit\n' | CA_LLM=fake python -m context_assembler
+cat last_prompt.xml
+```
+
+`/inspect` prints the five estimates above and their sum. These counts exclude the surrounding XML tags and API metadata. The command writes the last attempted chat request to `./last_prompt.xml` or the file named by `CA_INSPECT_PATH`. Its `<system>` element contains the verbatim system prompt. Each `<message>` has a role attribute and XML-escaped content that decodes to the original message.
+
+The snapshot captures what was sent before the answer and any memory update. Selection and extraction never replace it. The command makes no model call and stays out of history. Before the first chat request, it reports that there is nothing to inspect. The default file is ignored by Git. Keep snapshots private because they can include project data and note text.
+
+To see the system prompt and messages for every call, enable the append-only log.
 
 ```sh
 printf 'Hello\nWhat did I just say?\n/exit\n' | CA_LLM=fake CA_PROMPT_LOG=prompts.jsonl python -m context_assembler
@@ -142,4 +157,4 @@ python -m unittest discover -s tests
 python judge/check.py
 ```
 
-To exercise memory extraction, recall after a restart and note lookup with a running Ollama model, run `python judge/real_test.py`. It uses temporary state and notes.
+To exercise memory extraction, recall after a restart, note lookup and inspection with 300 distracting facts, run `python judge/real_test.py` with Ollama running. It uses temporary state, notes and inspection files.

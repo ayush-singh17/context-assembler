@@ -2,6 +2,7 @@ from collections import deque
 from html import escape
 from typing import Literal, NotRequired, TypedDict
 
+from . import budget
 from .memory import UPDATE_SCHEMA
 
 
@@ -60,13 +61,10 @@ def _blocks(*blocks: tuple[str, str]) -> str:
     )
 
 
-def _index(notes: dict[str, str]) -> str:
-    return "\n".join(f"{name}: {summary}" for name, summary in notes.items())
-
-
 class ContextBuilder:
     def __init__(self) -> None:
-        self._history: deque[tuple[str, str]] = deque(maxlen=6)
+        self._history: deque[tuple[str, str]] = deque(maxlen=budget.MAX_PAIRS)
+        self.last_chat: tuple[Prompt, dict[str, int]] | None = None
 
     def remember(self, user: str, assistant: str) -> None:
         self._history.append((user, assistant))
@@ -75,34 +73,44 @@ class ContextBuilder:
         self,
         message: str,
         state: str,
-        notes: dict[str, str] | None = None,
+        index: str = "",
         retrieved_note: str = "",
     ) -> Prompt:
-        system = _blocks(
-            ("role", CHAT_ROLE),
-            ("current_state", state),
-            ("memory_snippets", ""),
-            ("available_notes", _index(notes) if notes else ""),
-            ("retrieved_note", retrieved_note),
-        )
+        sections = {
+            "role": CHAT_ROLE,
+            "current_state": state,
+            "memory_snippets": "",
+            "available_notes": index,
+            "retrieved_note": retrieved_note,
+        }
+        counts = {
+            name: budget.escaped_tokens(text)
+            for name, text in sections.items() if name != "memory_snippets"
+        }
+        if counts["role"] > budget.ROLE_LIMIT:
+            raise ValueError("Chat role exceeds its token budget.")
 
         messages = []
-        for user, assistant in self._history:
+        for user, assistant in budget.trim_history(self._history, message):
             messages.append({"role": "user", "content": user})
             messages.append({"role": "assistant", "content": assistant})
         messages.append({"role": "user", "content": message})
-        return {"system": system, "messages": messages}
+        counts["history"] = sum(budget.escaped_tokens(m["content"]) for m in messages)
+        counts["total"] = sum(counts.values())
+        prompt: Prompt = {"system": _blocks(*sections.items()), "messages": messages}
+        self.last_chat = prompt, counts
+        return prompt
 
     @staticmethod
-    def build_selector(notes: dict[str, str], message: str) -> Prompt:
-        content = _blocks(("available_notes", _index(notes)), ("user_message", message))
+    def build_selector(index: str, names: tuple[str, ...], message: str) -> Prompt:
+        content = _blocks(("available_notes", index), ("user_message", message))
         return {
             "kind": "select",
             "system": _blocks(("selector_role", SELECTOR_ROLE)),
             "messages": [{"role": "user", "content": content}],
             "schema": {
                 "type": "object",
-                "properties": {"note": {"enum": [*notes, None]}},
+                "properties": {"note": {"enum": [*names, None]}},
                 "required": ["note"],
                 "additionalProperties": False,
             },

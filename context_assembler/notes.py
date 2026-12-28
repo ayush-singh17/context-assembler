@@ -5,10 +5,10 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
+from .budget import NOTE_CHARACTERS, trim_note
+
 
 SUMMARY_LIMIT = 100
-NOTE_LIMIT = 4000
-TRUNCATED = "\n[truncated]"
 
 
 def _summary(stream: TextIO) -> str:
@@ -43,7 +43,7 @@ class NoteIndex:
                     target, stream.fileno()
                 ):
                     return None
-                return _summary(stream) if summary else stream.read(NOTE_LIMIT + 1)
+                return _summary(stream) if summary else stream.read(NOTE_CHARACTERS + 1)
         except (OSError, UnicodeError, RuntimeError):
             self._warn(name)
             return None
@@ -78,12 +78,9 @@ class NoteIndex:
         content = self._read(filename, summary=False)
         if content is None:
             return ""
-        content = f"Reference from {filename}\n{content}"
-        if len(content) > NOTE_LIMIT:
-            return content[:NOTE_LIMIT - len(TRUNCATED)] + TRUNCATED
-        return content
+        return trim_note(f"Reference from {filename}\n{content}")
 
-    def read_selection(self, output: str) -> str:
+    def read_selection(self, output: str, listed: tuple[str, ...]) -> str:
         try:
             fields = json.loads(output, object_pairs_hook=tuple)
         except (ValueError, RecursionError):
@@ -91,6 +88,6 @@ class NoteIndex:
         if not isinstance(fields, tuple) or len(fields) != 1:
             return ""
         key, filename = fields[0]
-        if key != "note" or not isinstance(filename, str):
+        if key != "note" or not isinstance(filename, str) or filename not in listed:
             return ""
         return self.read_note(filename)
