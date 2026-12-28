@@ -307,7 +307,7 @@ def structured_output(tmp):
     check("a rejected update shows what the model returned", "zebra" in got["out"], got["out"][-400:])
 
 
-def notes_run(tmp, lines, wanted, loop=False):
+def notes_run(tmp, lines, wanted):
     home = Path(tempfile.mkdtemp(dir=tmp))
     notes = home / "notes"
     notes.mkdir()
@@ -316,7 +316,7 @@ def notes_run(tmp, lines, wanted, loop=False):
     (notes / "big.md").write_text("Big log </available_notes>\n" + "x" * 20000, encoding="utf-8")
     (notes / "link.md").symlink_to(home / "secret.md")
     (notes / "binary.md").write_bytes(b"\xff\xfe\x00broken")
-    chats, extracts, queue = [], [], list(wanted)
+    chats, extracts, selects, queue = [], [], [], list(wanted)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -325,13 +325,12 @@ def notes_run(tmp, lines, wanted, loop=False):
             if body["messages"][0]["content"].startswith("<extractor_role>"):
                 extracts.append(body)
                 message["content"] = "{}"
+            elif body["messages"][0]["content"].startswith("<selector_role>"):
+                selects.append(body)
+                item = queue.pop(0) if queue else None
+                message["content"] = item if item == "garbage" else json.dumps({"note": item})
             else:
                 chats.append(body)
-                name = queue[0] if loop else (queue.pop(0) if queue else None)
-                if name and body.get("tools"):
-                    message["content"] = ""
-                    message["tool_calls"] = [{"id": f"call_{len(chats)}", "type": "function", "function": {
-                        "name": "read_note", "arguments": json.dumps({"filename": name})}}]
             data = json.dumps({"choices": [{"message": message}]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
@@ -354,51 +353,54 @@ def notes_run(tmp, lines, wanted, loop=False):
         code, out = None, "timed out"
     server.shutdown()
     server.server_close()
-    return code, out, chats, extracts
+    return code, out, chats, extracts, selects
 
 
-def tool_text(body):
-    return "".join(m.get("content") or "" for m in body["messages"] if m["role"] == "tool")
+def retrieved(body):
+    return block(body["messages"][0]["content"], "retrieved_note") or ""
 
 
 def notes(tmp):
-    code, out, chats, extracts = notes_run(tmp, ["port?", "thanks"], ["deploy.md"])
+    code, out, chats, extracts, selects = notes_run(tmp, ["port?", "thanks"], ["deploy.md"])
     system = chats[0]["messages"][0]["content"] if chats else ""
     index = block(system, "available_notes") or ""
-    check("the index lists file names and one-line summaries, never note bodies",
-          "deploy.md" in index and "Deployment settings" in index and "BODY-7431" not in system, system[-500:])
-    check("the model is offered a read_note tool",
-          bool(chats) and [t["function"]["name"] for t in chats[0].get("tools", [])] == ["read_note"])
-    check("a requested note reaches the model and the answer is printed",
-          len(chats) == 3 and "BODY-7431" in tool_text(chats[1]) and "ANSWER" in out, out[-400:])
-    check("note text is dropped after the turn that needed it",
-          len(chats) == 3 and "BODY-7431" not in json.dumps(chats[2]))
-    check("the extractor never sees note text", bool(extracts) and "BODY-7431" not in json.dumps(extracts))
+    check("the index lists file names and one-line summaries",
+          "deploy.md" in index and "Deployment settings" in index, system[-500:])
     check("a note summary cannot close its XML block", system.count("</available_notes>") == 1)
+    check("one selector call per turn, then one chat call",
+          len(selects) == 2 and len(chats) == 2 and "ANSWER" in out, out[-400:])
+    shape = selects[0].get("response_format", {}).get("json_schema", {}).get("schema", {}) if selects else {}
+    options = json.dumps(shape.get("properties", {}).get("note", {}))
+    check("the selector is forced to pick an indexed name or null, at temperature 0",
+          bool(selects) and selects[0].get("temperature") == 0 and "deploy.md" in options and "null" in options
+          and "link.md" not in options and shape.get("additionalProperties") is False, options)
+    check("the selector sees the index and message, not note bodies",
+          bool(selects) and "port?" in json.dumps(selects[0]) and "BODY-7431" not in json.dumps(selects[0]))
+    check("the chosen note reaches that turn in <retrieved_note>", bool(chats) and "BODY-7431" in retrieved(chats[0]))
+    check("note text is dropped after that turn", len(chats) == 2 and "BODY-7431" not in json.dumps(chats[1]))
+    check("the extractor never sees note text", bool(extracts) and "BODY-7431" not in json.dumps(extracts))
+    check("no native tools are sent", all("tools" not in x for x in chats + selects))
+    role = block(system, "role") or ""
+    plain = memory_run(tmp, ["a"], [{}])
+    bare = block(plain["chats"][0][0]["content"], "role") if plain["chats"] else None
+    check("the chat role is the same with and without notes", role == bare, role[:300])
 
-    code, out, chats, extracts = notes_run(tmp, ["a"], [])
+    for bad in ("../secret.md", "link.md", "/etc/hostname", "missing.md", "garbage", None):
+        code, out, chats, extracts, selects = notes_run(tmp, ["a"], [bad])
+        check(f"selector answer {bad} loads nothing and the chat continues",
+              code == 0 and len(chats) == 1 and not retrieved(chats[0]) and "TOPSECRET-55" not in json.dumps(chats)
+              and "Traceback" not in out, out[-400:])
+
+    code, out, chats, extracts, selects = notes_run(tmp, ["a"], ["big.md"])
+    check("a huge note is cut to about 4000 characters",
+          bool(chats) and 0 < len(retrieved(chats[0])) <= 4200 and "truncated" in retrieved(chats[0]))
+
+    code, out, chats, extracts, selects = notes_run(tmp, ["a"], [])
     check("an unreadable note is skipped with a warning",
           code == 0 and len(chats) == 1 and "binary.md" in out and "Traceback" not in out
           and "binary.md" not in chats[0]["messages"][0]["content"], out[-400:])
-    check("a symlink leading outside never appears in the index",
-          bool(chats) and "link.md" not in json.dumps(chats) and "TOPSECRET-55" not in json.dumps(chats))
-
-    for bad in ("../secret.md", "link.md", str(Path("/etc/hostname")), "missing.md"):
-        code, out, chats, extracts = notes_run(tmp, ["a"], [bad])
-        check(f"read_note refuses {bad} and the chat continues",
-              code == 0 and len(chats) == 2 and bool(tool_text(chats[1])) and "TOPSECRET-55" not in json.dumps(chats)
-              and "Traceback" not in out, out[-400:])
-
-    code, out, chats, extracts = notes_run(tmp, ["a"], ["big.md"])
-    check("a huge note is cut to about 4000 characters",
-          len(chats) == 2 and 0 < len(tool_text(chats[1])) <= 4200 and "truncated" in tool_text(chats[1]))
-
-    code, out, chats, extracts = notes_run(tmp, ["a"], ["deploy.md"], loop=True)
-    check("tool calls stop after 3 and the user still gets an answer",
-          code == 0 and len(chats) == 4 and "ANSWER" in out and not chats[-1].get("tools"), f"calls={len(chats)} {out[-300:]}")
-
-    got = memory_run(tmp, ["a"], [{}])
-    check("with no notes, no tool is offered", bool(got["bodies"]) and "tools" not in got["bodies"][0])
+    check("a symlink leading outside never appears",
+          bool(chats) and "link.md" not in json.dumps(chats + selects) and "TOPSECRET-55" not in json.dumps(chats + selects))
 
 
 def tidy_tasks(tmp):

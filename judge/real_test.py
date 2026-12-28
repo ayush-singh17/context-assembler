@@ -51,6 +51,10 @@ with tempfile.TemporaryDirectory() as folder:
     third = chat(["What port does the staging server use?"], env)
 
 print(raw)
+replies = early.stdout + first.stdout
+check("updates get a short Understood", replies.count("Understood.") >= 4)
+check("ordinary questions are still answered", "84" in replies)
+check("no tool syntax leaks into replies", "read_note" not in replies)
 claims = re.findall(r"(?i)\bi(?:'ve| have)\b|\bhas been\b|\btask (?:added|removed|completed)\b", early.stdout + first.stdout)
 check("no reply claims to have done something", not claims)
 check("the task was added before it was removed", added)
