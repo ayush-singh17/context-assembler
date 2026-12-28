@@ -38,7 +38,7 @@ def chat(lines, tmp, state=None, extra=None):
     except subprocess.TimeoutExpired:
         return None, "", []
     calls = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
-    return proc.returncode, proc.stdout + proc.stderr, calls
+    return proc.returncode, proc.stdout + proc.stderr, [c for c in calls if c.get("kind") != "extract"]
 
 
 def block(system, tag):
@@ -146,6 +146,14 @@ def local_model(tmp):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if body["messages"][0]["content"].startswith("<extractor_role>"):
+                content = "{}"
+                data = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             seen.append((self.path, body))
             data = json.dumps({"choices": [{"message": {"role": "assistant", "content": f"LOCAL_REPLY {len(seen)}"}}]}).encode()
             self.send_response(200)
@@ -177,6 +185,103 @@ def local_model(tmp):
           and [m["content"] for m in calls[1]["messages"]] == ["second"], out[-400:])
 
 
+def memory_run(tmp, lines, updates, state=None, fresh=True):
+    chats, extracts, queue = [], [], list(updates)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            status, content = 200, "OK"
+            if body["messages"][0]["content"].startswith("<extractor_role>"):
+                extracts.append(body["messages"])
+                item = queue.pop(0) if queue else {}
+                if item is None:
+                    status = 500
+                content = item if isinstance(item, str) else json.dumps(item)
+            else:
+                chats.append(body["messages"])
+            data = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]}).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    path = tmp / "memory" / "state.json"
+    path.parent.mkdir(exist_ok=True)
+    if fresh:
+        for old in path.parent.iterdir():
+            old.unlink()
+        if state is not None:
+            path.write_text(state, encoding="utf-8")
+    env = dict(os.environ, CA_LLM="ollama", CA_OLLAMA_URL=f"http://127.0.0.1:{server.server_port}",
+               CA_STATE_PATH=str(path), NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+    env.pop("CA_PROMPT_LOG", None)
+    try:
+        proc = subprocess.run([sys.executable, "-m", "context_assembler"], input="".join(x + "\n" for x in lines),
+                              capture_output=True, text=True, timeout=30, cwd=ROOT, env=env)
+        code, out = proc.returncode, proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired:
+        code, out = None, "timed out"
+    server.shutdown()
+    server.server_close()
+    raw = path.read_text(encoding="utf-8") if path.exists() else ""
+    try:
+        saved = json.loads(raw or "{}")
+    except ValueError:
+        saved = {}
+    return {"code": code, "out": out, "chats": chats, "extracts": extracts, "raw": raw, "state": saved, "path": path}
+
+
+def memory(tmp):
+    got = memory_run(tmp, ["code is kiwi-9", "second"], [{"facts": {"codeword": "kiwi-9"}}])
+    check("a new fact is saved to state.json", got["state"].get("facts") == {"codeword": "kiwi-9"}, got["out"][-400:])
+    check("the next chat call sees the saved fact",
+          len(got["chats"]) == 2 and "kiwi-9" in got["chats"][1][0]["content"])
+    later = json.dumps(got["extracts"][-1]) if got["extracts"] else ""
+    check("one extractor call per turn, carrying only the latest exchange and state",
+          len(got["extracts"]) == 2 and "second" in later and len(got["extracts"][-1]) == 2
+          and later.count("code is kiwi-9") == 0, later[:400])
+
+    again = memory_run(tmp, ["hello"], [], fresh=False)
+    check("memory survives a restart", bool(again["chats"]) and "kiwi-9" in again["chats"][0][0]["content"])
+
+    got = memory_run(tmp, ["a", "b"], [{"decisions": {"database": "sqlite"}}, {"decisions": {"database": "postgres"}}])
+    check("changing your mind keeps only the latest decision",
+          got["state"].get("decisions") == {"database": "postgres"} and "sqlite" not in got["raw"], got["raw"])
+
+    start = json.dumps({"tasks": ["old"], "facts": {"gone": "x"}, "mine": {"keep": 1}})
+    got = memory_run(tmp, ["a", "b"], [{"add_tasks": ["new", "new"]}, {"remove_tasks": ["old"], "facts": {"gone": None}}], start)
+    check("tasks are added once and removed, null deletes, unknown keys survive",
+          got["state"].get("tasks") == ["new"] and got["state"].get("facts", {}) == {}
+          and got["state"].get("mine") == {"keep": 1}, got["raw"])
+
+    got = memory_run(tmp, ["a"], [{"add_tasks": ["new"]}], start)
+    backup = got["path"].with_name("state.json.bak")
+    check("the previous state is kept in state.json.bak",
+          backup.exists() and backup.read_text(encoding="utf-8") == start)
+
+    got = memory_run(tmp, ["a"], ['```json\n{"add_tasks": ["fenced"]}\n```'])
+    check("JSON wrapped in a code fence is accepted", got["state"].get("tasks") == ["fenced"], got["out"][-400:])
+
+    bad = ["not json", {"add_tasks": "text"}, {"facts": ["x"]}, {"facts": {"a": {"b": 1}}},
+           {"add_tasks": ["ok"], "decisions": 5}, "[1]", {}, None]
+    got = memory_run(tmp, [f"m{i}" for i in range(len(bad))], bad, start)
+    check("bad or empty extractor output never touches state.json",
+          got["raw"] == start and not got["path"].with_name("state.json.bak").exists(), got["raw"])
+    check("extractor failures do not stop the chat",
+          got["code"] == 0 and len(got["chats"]) == len(bad) and "Traceback" not in got["out"], got["out"][-400:])
+
+    got = memory_run(tmp, [f"m{i}" for i in range(10)], [{"facts": {"codeword": "kiwi-9"}}])
+    check("a fact outlives the 6-turn chat window",
+          len(got["chats"]) == 10 and "kiwi-9" in got["chats"][-1][0]["content"]
+          and all("m0" != m["content"] for m in got["chats"][-1]))
+
+
 def repo_rules():
     files = [p for p in ROOT.rglob("*") if p.is_file() and not SKIP & set(p.relative_to(ROOT).parts)]
     comments, secrets = [], []
@@ -199,6 +304,9 @@ def repo_rules():
     ignore = ROOT / ".gitignore"
     lines = ignore.read_text().split() if ignore.exists() else []
     check(".env and state.json are gitignored", ".env" in lines and "state.json" in lines)
+    tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout
+    check("no .DS_Store is committed", ".DS_Store" not in tracked)
+    check("state.json.bak is gitignored", "state.json.bak" in lines)
     check("README.md exists and shows the run command",
           (ROOT / "README.md").exists() and "python -m context_assembler" in (ROOT / "README.md").read_text())
 
@@ -207,6 +315,7 @@ with tempfile.TemporaryDirectory() as folder:
     run(Path(folder))
     real_use(Path(folder))
     local_model(Path(folder))
+    memory(Path(folder))
 repo_rules()
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
