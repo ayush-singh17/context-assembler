@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .context_builder import Prompt
+from .memory import UPDATE_SCHEMA
 
 
 class ReplyError(Exception):
@@ -39,6 +40,12 @@ def _ollama_llm() -> Callable[[Prompt], str]:
             "messages": [system, *prompt["messages"]],
             "stream": False,
         }
+        if prompt.get("kind") == "extract":
+            payload["temperature"] = 0
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "memory_update", "schema": UPDATE_SCHEMA},
+            }
         if not base_url.startswith(("http://", "https://")):
             raise ReplyError("Ollama needs an HTTP or HTTPS URL. Check CA_OLLAMA_URL.")
         try:

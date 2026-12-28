@@ -4,6 +4,26 @@ import re
 
 SECTIONS = ("preferences", "decisions", "facts")
 TASK_FIELDS = ("add_tasks", "remove_tasks")
+UPDATE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **{
+            name: {"type": "array", "items": {"type": "string"}}
+            for name in TASK_FIELDS
+        },
+        **{
+            name: {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+            for name in SECTIONS
+        },
+    },
+    "additionalProperties": False,
+}
+
+
+class RejectedUpdate(ValueError):
+    def __init__(self, reason: str, output: str) -> None:
+        super().__init__(reason)
+        self.output = output
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict:
@@ -59,7 +79,10 @@ def parse_update(output: str) -> dict:
 def merge_memory(state_text: str, output: str) -> dict | None:
     state = json.loads(state_text, object_pairs_hook=_unique_object)
     _validate_state(state)
-    update = parse_update(output)
+    try:
+        update = parse_update(output)
+    except (ValueError, RecursionError) as error:
+        raise RejectedUpdate(str(error), output) from error
     current = {"tasks": [], "preferences": {}, "decisions": {}, "facts": {}, **state}
     tasks = dict.fromkeys(current["tasks"])
     for task in update.get("add_tasks", []):

@@ -54,9 +54,11 @@ We switched to PostgreSQL. Remove the task to write the migration.
 /exit
 ```
 
-Inspect `state.json`, then start the chat again and ask which database you chose. The assistant is instructed to mention saved information only when relevant. The last six exchanges stay in memory for this session. Only the saved state carries over to the next session.
+Inspect `state.json`, then start the chat again and ask which database you chose. The chat assistant can only talk. It should mention project details only when asked or clearly relevant. The CLI handles saving after the reply, so a conversational acknowledgement cannot confirm a write. The last six exchanges stay in memory for this session. Only the saved state carries over to the next session.
 
 After printing each successful reply, the CLI calls the same model with a separate `<extractor_role>` prompt. One user message contains three XML blocks, `<current_state>`, `<user_message>` and `<assistant_reply>`. Each block's text is escaped. The extractor sees no earlier messages and is instructed to record only what the user explicitly said.
+
+Only Ollama extraction requests set temperature to zero and send a JSON Schema in `response_format`. The schema restricts output to the five optional fields below. The CLI still validates every update from every provider.
 
 The extractor returns a JSON object, optionally inside a code fence. All fields are optional. For example, a change of database and a completed task might produce this update.
 
@@ -80,7 +82,7 @@ The CLI validates the entire update before merging it. Unknown fields in an upda
 - `CA_STATE_PATH` selects the state file. The default is `./state.json`. A missing file is treated as `{}` until the first real change.
 - Invalid JSON stops the chat with a file error. A valid JSON file with an unexpected shape produces a warning and stays untouched. The state must be an object. When present, `tasks` must contain unique strings and the three named sections must be objects with string values.
 - An empty or redundant update writes nothing. On a change, the CLI copies the previous file to the same path with `.bak` appended, then atomically replaces the state file. It skips the save if the file changed during the turn.
-- If the chat request fails, the CLI skips that turn. If extraction fails or the update is invalid, the CLI warns and keeps the successful exchange in chat history. You can keep chatting.
+- If the chat request fails, the CLI skips that turn. If extraction fails or the update is invalid, the CLI warns and keeps the successful exchange in chat history. For rejected updates, the warning includes the first 80 characters of model output on one line. This preview can contain project data.
 
 To undo the last save, quit the chat and copy the backup over the state file. With the default path, run `cp state.json.bak state.json`. A backup exists only after an existing file has been updated. Keep custom paths and backups private.
 
@@ -113,3 +115,5 @@ Both commands run without an API key or a running Ollama instance.
 python -m unittest discover -s tests
 python judge/check.py
 ```
+
+To exercise memory extraction and recall after a restart with a running Ollama model, run `python judge/real_test.py`. It uses a temporary state file.

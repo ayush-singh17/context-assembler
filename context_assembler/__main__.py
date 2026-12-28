@@ -4,9 +4,16 @@ from pathlib import Path
 
 from .context_builder import ContextBuilder, Prompt
 from .llm import ReplyError, create_llm
-from .memory import merge_memory
+from .memory import RejectedUpdate, merge_memory
 from .prompt_log import log_prompt
 from .state import load_state, save_state
+
+
+def _output_preview(output: str) -> str:
+    key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    if key:
+        output = output.replace(key, "*" * len(key))
+    return "".join(char if char.isprintable() else " " for char in output[:80])
 
 
 def chat() -> None:
@@ -48,6 +55,8 @@ def chat() -> None:
                 save_state(state_path, original, updated)
         except (ReplyError, OSError, ValueError, RecursionError) as error:
             reason = " ".join(str(error).split())
+            if isinstance(error, RejectedUpdate):
+                reason += f" Rejected output — {_output_preview(error.output)}"
             print(f"Warning — memory unchanged. {reason}", file=sys.stderr)
 
 
