@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import tokenize
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -138,6 +140,43 @@ def real_use(tmp):
     check("Ctrl-C quits without a traceback", proc.returncode in (0, 130) and "Traceback" not in err, err[-400:])
 
 
+def local_model(tmp):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, body))
+            data = json.dumps({"choices": [{"message": {"role": "assistant", "content": f"LOCAL_REPLY {len(seen)}"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {"CA_LLM": "ollama", "CA_OLLAMA_URL": f"http://127.0.0.1:{server.server_port}",
+           "CA_MODEL": "stub-model", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    code, out, calls = chat(["first", "second", "/exit"], tmp, extra=env)
+    server.shutdown()
+    server.server_close()
+    check("ollama mode chats with no API key",
+          code == 0 and "LOCAL_REPLY 2" in out and [x[0] for x in seen] == ["/v1/chat/completions"] * 2, out[-400:])
+    sent = seen[-1][1] if seen else {}
+    check("ollama receives the built context and history, using CA_MODEL",
+          len(calls) == 2 and sent.get("model") == "stub-model"
+          and sent.get("messages") == [{"role": "system", "content": calls[1]["system"]}] + calls[1]["messages"],
+          json.dumps(sent)[:400])
+    code, out, calls = chat(["first", "second", "/exit"], tmp, extra=env)
+    check("ollama not running gives a clear error and the chat stays alive",
+          code == 0 and len(calls) == 2 and "ollama" in out.lower() and "Traceback" not in out
+          and [m["content"] for m in calls[1]["messages"]] == ["second"], out[-400:])
+
+
 def repo_rules():
     files = [p for p in ROOT.rglob("*") if p.is_file() and not SKIP & set(p.relative_to(ROOT).parts)]
     comments, secrets = [], []
@@ -167,6 +206,7 @@ def repo_rules():
 with tempfile.TemporaryDirectory() as folder:
     run(Path(folder))
     real_use(Path(folder))
+    local_model(Path(folder))
 repo_rules()
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
