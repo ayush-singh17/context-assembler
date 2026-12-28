@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,13 +34,6 @@ with tempfile.TemporaryDirectory() as folder:
     env = dict(os.environ, CA_LLM="ollama", CA_STATE_PATH=str(path))
     env.pop("CA_PROMPT_LOG", None)
     env["CA_NOTES_DIR"] = str(Path(folder) / "notes")
-    early = chat(TURNS[:2], env)
-    added = path.exists() and "phase 3" in path.read_text(encoding="utf-8").lower()
-    first = chat(TURNS[2:], env)
-    first.stderr += early.stderr
-    raw = path.read_text(encoding="utf-8") if path.exists() else "{}"
-    state = json.loads(raw)
-    second = chat([QUESTION], env)
     notes = Path(folder) / "notes"
     notes.mkdir()
     for number, topic in enumerate(["Team lunch ideas", "Old logo feedback", "Holiday calendar", "Reading list",
@@ -47,9 +41,18 @@ with tempfile.TemporaryDirectory() as folder:
         (notes / f"note{number}.md").write_text(f"# {topic}\n\nNothing about servers here.\n", encoding="utf-8")
     (notes / "deploy.md").write_text("# Deployment and server settings\n\nThe staging server listens on port 7431.\n",
                                      encoding="utf-8")
+    early = chat(TURNS[:2], env)
+    added = path.exists() and "phase 3" in path.read_text(encoding="utf-8").lower()
+    first = chat(TURNS[2:], env)
+    first.stderr += early.stderr
+    raw = path.read_text(encoding="utf-8") if path.exists() else "{}"
+    state = json.loads(raw)
+    second = chat([QUESTION], env)
     third = chat(["What port does the staging server use?"], env)
 
 print(raw)
+claims = re.findall(r"(?i)\bi(?:'ve| have)\b|\bhas been\b|\btask (?:added|removed|completed)\b", early.stdout + first.stdout)
+check("no reply claims to have done something", not claims)
 check("the task was added before it was removed", added)
 check("finds the answer in the right note", "7431" in third.stdout and not third.stderr.strip())
 check("no memory warnings or request errors", not first.stderr.strip() and not second.stderr.strip())
