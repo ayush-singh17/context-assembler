@@ -39,7 +39,7 @@ Before each turn, Python builds the index from the first non-empty line of each 
 
 When the index has entries, an Ollama turn has three steps.
 
-1. **Select.** A separate `<selector_role>` request gets one user message containing only the escaped `<available_notes>` index and `<user_message>`. The selector runs at temperature zero. Its JSON Schema requires exactly one field, `note`, containing an indexed filename or `null`. For the example above it can return `{"note":"review.md"}`.
+1. **Select.** A separate `<selector_role>` request gets one user message containing only the escaped `<available_notes>` index and `<user_message>`. The selector runs at temperature zero. Its JSON Schema requires exactly one field, `note`, containing an indexed filename or `null`. The prompt defaults to `null` for updates and questions that need no note. For the example above it can return `{"note":"review.md"}`.
 2. **Chat.** Python validates the response and reads at most one note. Only exact indexed names are accepted. Paths and symlinks leading outside the directory are blocked, with the location checked again at read time. The CLI inserts the escaped text into `<retrieved_note>` for this turn. The 4,000-character limit includes the source label and the `[truncated]` marker if cut. A null selection, malformed output, failed request or unavailable file leaves the block empty and chat continues.
 3. **Extract.** After a successful answer, the extractor receives the saved state, current user message and final answer. The index and retrieved note stay out of extraction and history. The answer itself can still quote details from a note.
 
