@@ -13,7 +13,7 @@ from context_assembler.llm import ReplyError, create_llm
 
 
 class ExtractionTests(unittest.TestCase):
-    def test_only_ollama_extraction_requests_a_schema(self):
+    def test_ollama_constrains_extraction_and_leaves_chat_unconstrained(self):
         builder = ContextBuilder()
         response = b'{"choices":[{"message":{"content":"{}"}}]}'
         with patch.dict(os.environ, {"CA_LLM": "ollama"}, clear=True):

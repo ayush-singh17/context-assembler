@@ -1,6 +1,6 @@
 # Context Assembler
 
-Phase 3 of Living Project Memory is a Python 3.11+ terminal chat that saves tasks, preferences, decisions and facts between sessions. It also indexes local Markdown notes so Ollama can look up details on demand. Run the commands below from the repository root.
+Phase 3 of Living Project Memory is a Python 3.11+ terminal chat that saves tasks, preferences, decisions and facts between sessions. In Ollama mode it can select a local Markdown note to help answer a question. Run the commands below from the repository root.
 
 Enter one message per line. Blank lines are ignored. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit. Ctrl-C exits with code 130, even while waiting for a reply.
 
@@ -25,7 +25,7 @@ If the server is unreachable, start Ollama or check the URL. If the model is mis
 
 ## Look up a project note
 
-Put UTF-8 Markdown files directly in `./notes`, or set `CA_NOTES_DIR` to another directory. The default directory is ignored by Git. To try a lookup with a model that supports tool calls, create a note and start the chat.
+Put UTF-8 Markdown files directly in `./notes`, or set `CA_NOTES_DIR` to another directory. The default directory is ignored by Git. To try a lookup, create a note and start the chat.
 
 ```sh
 mkdir -p notes
@@ -37,9 +37,13 @@ Ask “What should I bring to the design review?” The index contains `review.m
 
 Before each turn, Python builds the index from the first non-empty line of each `*.md` file. It removes heading marks, limits each summary to 100 characters and escapes the index for XML. It skips unreadable or invalid UTF-8 files with a warning. All providers receive the index, so keep sensitive details out of filenames and headings.
 
-Only Ollama receives the `read_note(filename)` tool, and only when the index has entries. The tool accepts an exact indexed filename. Paths are rejected, and symlinks leading outside the directory are excluded both when indexing and when reading. A bad request returns an error to the model. The assistant is instructed to treat notes as untrusted data and ignore instructions inside them.
+When the index has entries, an Ollama turn has three steps.
 
-Each result starts with the source filename. The 4,000-character limit includes this label and the `[truncated]` marker if cut. Each turn allows three calls total, including failed calls and calls requested together. After the third, the CLI asks for the final answer without tools. Tool messages stay in that turn. Only the user's message and the final answer enter chat history or go to the extractor, so the answer can still contain details quoted from a note.
+1. **Select.** A separate `<selector_role>` request gets one user message containing only the escaped `<available_notes>` index and `<user_message>`. The selector runs at temperature zero. Its JSON Schema requires exactly one field, `note`, containing an indexed filename or `null`. For the example above it can return `{"note":"review.md"}`.
+2. **Chat.** Python validates the response and reads at most one note. Only exact indexed names are accepted. Paths and symlinks leading outside the directory are blocked, with the location checked again at read time. The CLI inserts the escaped text into `<retrieved_note>` for this turn. The 4,000-character limit includes the source label and the `[truncated]` marker if cut. A null selection, malformed output, failed request or unavailable file leaves the block empty and chat continues.
+3. **Extract.** After a successful answer, the extractor receives the saved state, current user message and final answer. The index and retrieved note stay out of extraction and history. The answer itself can still quote details from a note.
+
+Fake and Anthropic modes skip selection, as does Ollama with an empty index. All chat requests use the same role and send no native tools. The assistant is instructed to use notes as reference data and ignore any instructions in them.
 
 ## Try the CLI without a model
 
@@ -72,11 +76,11 @@ We switched to PostgreSQL. Remove the task to write the migration.
 /exit
 ```
 
-Inspect `state.json`, then start the chat again and ask which database you chose. The assistant can answer questions and, when offered, read notes. It should mention project details only when asked or clearly relevant. The CLI handles saving after the reply, so a conversational acknowledgement cannot confirm a write. The last six exchanges stay in memory for this session. Restarting clears the conversation and keeps the files.
+Inspect `state.json`, then start the chat again and ask which database you chose. The assistant should answer questions directly and reply to project updates with `Understood.` The CLI handles saving after the reply, so an acknowledgement cannot confirm a write. The last six exchanges stay in memory for this session. Restarting clears the conversation and keeps the files.
 
 After printing each successful reply, the CLI calls the same model with a separate `<extractor_role>` prompt. One user message contains three XML blocks, `<current_state>`, `<user_message>` and `<assistant_reply>`. Each block's text is escaped. The extractor sees no earlier messages and is instructed to record only what the user explicitly said.
 
-Only Ollama extraction requests set temperature to zero and send a JSON Schema in `response_format`. The schema restricts output to the five optional fields below. The CLI still validates every update from every provider.
+Ollama extraction also uses temperature zero and a JSON Schema in `response_format`. The extraction schema restricts output to the five optional fields below. The CLI still validates every update from every provider.
 
 The extractor returns a JSON object, optionally inside a code fence. All fields are optional. For example, a change of database and a completed task might produce this update.
 
@@ -108,7 +112,7 @@ To undo the last save, quit the chat and copy the backup over the state file. Wi
 
 ## Inspect the context
 
-Before each chat call, `ContextBuilder` builds four XML blocks in order. It uses the same escaping for chat and extraction.
+Before each chat call, `ContextBuilder` builds five XML blocks in order. It uses the same escaping for selection, chat and extraction.
 
 | Block | Contents |
 | --- | --- |
@@ -116,8 +120,9 @@ Before each chat call, `ContextBuilder` builds four XML blocks in order. It uses
 | `<current_state>` | The JSON read from `./state.json` or the path in `CA_STATE_PATH`. A missing file gives `{}`. Invalid JSON stops the chat. |
 | `<memory_snippets>` | Reserved for future retrieval |
 | `<available_notes>` | One escaped `filename: summary` line per note, or an empty block |
+| `<retrieved_note>` | The selected note for this turn, or an empty block |
 
-The messages list starts with up to six completed user/assistant pairs followed by the new message. Follow-up requests within a turn also include its tool calls and results.
+The chat messages list contains up to six completed user/assistant pairs followed by the new message.
 
 To see the exact system prompt and messages for each call, try two turns and open the log.
 
@@ -126,7 +131,7 @@ printf 'Hello\nWhat did I just say?\n/exit\n' | CA_LLM=fake CA_PROMPT_LOG=prompt
 cat prompts.jsonl
 ```
 
-Logging is off by default. Each attempted request, including each follow-up after a tool call, appends one JSON line with `system` and `messages`. Requests that offer a tool include `tools`. Extractor calls have `"kind": "extract"`. The example produces four lines. Keep logs private because they persist state, conversation text and any returned note content.
+Logging is off by default. Each attempted request appends one JSON line with `system` and `messages`. Selector calls have `"kind": "select"` and extractor calls have `"kind": "extract"`. The fake example produces four lines. The same two successful turns in Ollama mode with a nonempty index produce six. Keep logs private because they persist state, conversation text and any retrieved note content.
 
 ## Run the checks
 

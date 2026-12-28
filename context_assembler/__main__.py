@@ -2,48 +2,27 @@ import os
 import sys
 from pathlib import Path
 
-from .context_builder import ContextBuilder, Message, Prompt
-from .llm import Provider, ReplyError, ToolRequest, create_llm
+from .context_builder import ContextBuilder, Prompt
+from .llm import Provider, ReplyError, create_llm
 from .memory import RejectedUpdate, merge_memory
 from .notes import NoteIndex
 from .prompt_log import log_prompt
 from .state import load_state, save_state
 
 
-MAX_TOOL_CALLS = 3
-
-
 def _chat_turn(
     builder: ContextBuilder, ask: Provider, notes: NoteIndex, message: str, state: str
 ) -> str:
     index = notes.refresh()
-    exchange: list[Message] = []
-    ollama = os.getenv("CA_LLM") == "ollama"
-    remaining = MAX_TOOL_CALLS
-    while True:
-        context = builder.build(
-            message, state, index, allow_lookup=ollama and remaining > 0
-        )
-        context["messages"].extend(exchange)
-        response = ask(context)
-        if isinstance(response, str):
-            return response
-        if not context.get("tools") or not response.calls:
-            raise ReplyError("Expected a final answer from Ollama.")
-
-        calls = response.calls[:remaining]
-        exchange.append({"role": "assistant", "content": response.content, "tool_calls": calls})
-        for call in calls:
-            remaining -= 1
-            if not isinstance(call.get("id"), str) or not call["id"].strip():
-                call["id"] = f"call_{MAX_TOOL_CALLS - remaining}"
-            exchange.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call["id"],
-                    "content": notes.call(call["function"]),
-                }
-            )
+    retrieved = ""
+    if index and os.getenv("CA_LLM") == "ollama":
+        try:
+            selection = ask(builder.build_selector(index, message))
+        except ReplyError:
+            pass
+        else:
+            retrieved = notes.read_selection(selection)
+    return ask(builder.build(message, state, index, retrieved))
 
 
 def _output_preview(output: str) -> str:
@@ -61,7 +40,7 @@ def chat() -> None:
     log_path = os.getenv("CA_PROMPT_LOG")
     prompt = "> " if sys.stdin.isatty() else ""
 
-    def ask(context: Prompt) -> str | ToolRequest:
+    def ask(context: Prompt) -> str:
         if log_path:
             log_prompt(Path(log_path), context)
         return reply(context)
@@ -88,10 +67,7 @@ def chat() -> None:
 
         try:
             extraction = builder.build_extractor(state, message, answer)
-            output = ask(extraction)
-            if not isinstance(output, str):
-                raise ReplyError("Expected an extractor response without tools.")
-            updated = merge_memory(state, output)
+            updated = merge_memory(state, ask(extraction))
             if updated is not None:
                 save_state(state_path, original, updated)
         except (ReplyError, OSError, ValueError, RecursionError) as error:

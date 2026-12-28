@@ -9,19 +9,6 @@ from typing import TextIO
 SUMMARY_LIMIT = 100
 NOTE_LIMIT = 4000
 TRUNCATED = "\n[truncated]"
-READ_NOTE = {
-    "type": "function",
-    "function": {
-        "name": "read_note",
-        "description": "Read a project note using its exact filename from available_notes.",
-        "parameters": {
-            "type": "object",
-            "properties": {"filename": {"type": "string"}},
-            "required": ["filename"],
-            "additionalProperties": False,
-        },
-    },
-}
 
 
 def _summary(stream: TextIO) -> str:
@@ -61,18 +48,18 @@ class NoteIndex:
             self._warn(name)
             return None
 
-    def refresh(self) -> str:
+    def refresh(self) -> dict[str, str]:
         self._names.clear()
         try:
             self._root = self.directory.resolve(strict=True)
             entries = sorted(self._root.iterdir())
         except FileNotFoundError:
-            return ""
+            return {}
         except (OSError, RuntimeError):
             print("Warning — cannot open the notes directory.", file=sys.stderr)
-            return ""
+            return {}
 
-        lines = []
+        summaries = {}
         for entry in entries:
             name = entry.name
             if not name.endswith(".md") or not name.isprintable() or "\\" in name:
@@ -82,29 +69,28 @@ class NoteIndex:
                 continue
             self._warned.discard(name)
             self._names.add(name)
-            lines.append(f"{name}: {summary}")
-        return "\n".join(lines)
+            summaries[name] = summary
+        return summaries
 
     def read_note(self, filename: str) -> str:
         if not isinstance(filename, str) or filename not in self._names:
-            return "Error: choose an exact filename from available_notes."
+            return ""
         content = self._read(filename, summary=False)
         if content is None:
-            return "Error: this note could not be read."
+            return ""
         content = f"Reference from {filename}\n{content}"
         if len(content) > NOTE_LIMIT:
             return content[:NOTE_LIMIT - len(TRUNCATED)] + TRUNCATED
         return content
 
-    def call(self, function: dict) -> str:
-        if function.get("name") != "read_note":
-            return "Error: only read_note is available."
-        arguments = function.get("arguments")
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except (ValueError, RecursionError):
-                return "Error: invalid arguments for read_note."
-        if not isinstance(arguments, dict) or set(arguments) != {"filename"}:
-            return "Error: read_note requires only a filename."
-        return self.read_note(arguments["filename"])
+    def read_selection(self, output: str) -> str:
+        try:
+            fields = json.loads(output, object_pairs_hook=tuple)
+        except (ValueError, RecursionError):
+            return ""
+        if not isinstance(fields, tuple) or len(fields) != 1:
+            return ""
+        key, filename = fields[0]
+        if key != "note" or not isinstance(filename, str):
+            return ""
+        return self.read_note(filename)
