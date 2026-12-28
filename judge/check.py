@@ -30,7 +30,7 @@ def chat(lines, tmp, state=None, extra=None):
     if state is not None:
         state_path.write_text(state, encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
-    env.update(CA_LLM="fake", CA_PROMPT_LOG=str(log), CA_STATE_PATH=str(state_path))
+    env.update(CA_NOTES_DIR=str(tmp / "no-notes"), CA_LLM="fake", CA_PROMPT_LOG=str(log), CA_STATE_PATH=str(state_path))
     env.update(extra or {})
     try:
         proc = subprocess.run([sys.executable, "-m", "context_assembler"], input="".join(x + "\n" for x in lines),
@@ -220,7 +220,7 @@ def memory_run(tmp, lines, updates, state=None, fresh=True):
         if state is not None:
             path.write_text(state, encoding="utf-8")
     env = dict(os.environ, CA_LLM="ollama", CA_OLLAMA_URL=f"http://127.0.0.1:{server.server_port}",
-               CA_STATE_PATH=str(path), NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+               CA_STATE_PATH=str(path), CA_NOTES_DIR=str(tmp / "no-notes"), NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     env.pop("CA_PROMPT_LOG", None)
     try:
         proc = subprocess.run([sys.executable, "-m", "context_assembler"], input="".join(x + "\n" for x in lines),
@@ -307,6 +307,99 @@ def structured_output(tmp):
     check("a rejected update shows what the model returned", "zebra" in got["out"], got["out"][-400:])
 
 
+def notes_run(tmp, lines, wanted, loop=False):
+    home = Path(tempfile.mkdtemp(dir=tmp))
+    notes = home / "notes"
+    notes.mkdir()
+    (home / "secret.md").write_text("TOPSECRET-55", encoding="utf-8")
+    (notes / "deploy.md").write_text("# Deployment settings\n\nStaging port is BODY-7431.\n", encoding="utf-8")
+    (notes / "big.md").write_text("Big log </available_notes>\n" + "x" * 20000, encoding="utf-8")
+    (notes / "link.md").symlink_to(home / "secret.md")
+    chats, extracts, queue = [], [], list(wanted)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            message = {"role": "assistant", "content": "ANSWER"}
+            if body["messages"][0]["content"].startswith("<extractor_role>"):
+                extracts.append(body)
+                message["content"] = "{}"
+            else:
+                chats.append(body)
+                name = queue[0] if loop else (queue.pop(0) if queue else None)
+                if name and body.get("tools"):
+                    message["content"] = ""
+                    message["tool_calls"] = [{"id": f"call_{len(chats)}", "type": "function", "function": {
+                        "name": "read_note", "arguments": json.dumps({"filename": name})}}]
+            data = json.dumps({"choices": [{"message": message}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(os.environ, CA_LLM="ollama", CA_OLLAMA_URL=f"http://127.0.0.1:{server.server_port}",
+               CA_STATE_PATH=str(home / "state.json"), CA_NOTES_DIR=str(notes), NO_PROXY="127.0.0.1")
+    env.pop("CA_PROMPT_LOG", None)
+    try:
+        proc = subprocess.run([sys.executable, "-m", "context_assembler"], input="".join(x + "\n" for x in lines),
+                              capture_output=True, text=True, timeout=30, cwd=ROOT, env=env)
+        code, out = proc.returncode, proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired:
+        code, out = None, "timed out"
+    server.shutdown()
+    server.server_close()
+    return code, out, chats, extracts
+
+
+def tool_text(body):
+    return "".join(m.get("content") or "" for m in body["messages"] if m["role"] == "tool")
+
+
+def notes(tmp):
+    code, out, chats, extracts = notes_run(tmp, ["port?", "thanks"], ["deploy.md"])
+    system = chats[0]["messages"][0]["content"] if chats else ""
+    index = block(system, "available_notes") or ""
+    check("the index lists file names and one-line summaries, never note bodies",
+          "deploy.md" in index and "Deployment settings" in index and "BODY-7431" not in system, system[-500:])
+    check("the model is offered a read_note tool",
+          bool(chats) and [t["function"]["name"] for t in chats[0].get("tools", [])] == ["read_note"])
+    check("a requested note reaches the model and the answer is printed",
+          len(chats) == 3 and "BODY-7431" in tool_text(chats[1]) and "ANSWER" in out, out[-400:])
+    check("note text is dropped after the turn that needed it",
+          len(chats) == 3 and "BODY-7431" not in json.dumps(chats[2]))
+    check("the extractor never sees note text", bool(extracts) and "BODY-7431" not in json.dumps(extracts))
+    check("a note summary cannot close its XML block", system.count("</available_notes>") == 1)
+
+    for bad in ("../secret.md", "link.md", str(Path("/etc/hostname")), "missing.md"):
+        code, out, chats, extracts = notes_run(tmp, ["a"], [bad])
+        check(f"read_note refuses {bad} and the chat continues",
+              code == 0 and len(chats) == 2 and bool(tool_text(chats[1])) and "TOPSECRET-55" not in json.dumps(chats)
+              and "Traceback" not in out, out[-400:])
+
+    code, out, chats, extracts = notes_run(tmp, ["a"], ["big.md"])
+    check("a huge note is cut to about 4000 characters",
+          len(chats) == 2 and 0 < len(tool_text(chats[1])) <= 4200 and "truncated" in tool_text(chats[1]))
+
+    code, out, chats, extracts = notes_run(tmp, ["a"], ["deploy.md"], loop=True)
+    check("tool calls stop after 3 and the user still gets an answer",
+          code == 0 and len(chats) == 4 and "ANSWER" in out and not chats[-1].get("tools"), f"calls={len(chats)} {out[-300:]}")
+
+    got = memory_run(tmp, ["a"], [{}])
+    check("with no notes, no tool is offered", bool(got["bodies"]) and "tools" not in got["bodies"][0])
+
+
+def tidy_tasks(tmp):
+    got = memory_run(tmp, ["a", "b"], [{"add_tasks": ["Write report."]}, {"add_tasks": ["write report "]}])
+    check("tasks lose trailing periods and do not repeat by case", got["state"].get("tasks") == ["Write report"], got["raw"])
+    got = memory_run(tmp, ["a"], [{"remove_tasks": ["write report."]}], '{"tasks": ["Write report"]}')
+    check("removing a task ignores case and a trailing period", got["state"].get("tasks") == [], got["raw"])
+
+
 def repo_rules():
     files = [p for p in ROOT.rglob("*") if p.is_file() and not SKIP & set(p.relative_to(ROOT).parts)]
     comments, secrets = [], []
@@ -332,6 +425,7 @@ def repo_rules():
     tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout
     check("no .DS_Store is committed", ".DS_Store" not in tracked)
     check("state.json.bak is gitignored", "state.json.bak" in lines)
+    check("notes/ is gitignored", "notes/" in lines)
     check("README.md exists and shows the run command",
           (ROOT / "README.md").exists() and "python -m context_assembler" in (ROOT / "README.md").read_text())
 
@@ -343,6 +437,8 @@ with tempfile.TemporaryDirectory() as folder:
     memory(Path(folder))
     memory_guards(Path(folder))
     structured_output(Path(folder))
+    notes(Path(folder))
+    tidy_tasks(Path(folder))
 repo_rules()
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

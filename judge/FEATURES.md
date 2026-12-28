@@ -18,3 +18,11 @@
 | Forgetting | Says to drop a task or fact | It is removed |
 | Restart | Quits and reopens | Saved memory is still known |
 | Undo | Copies `state.json.bak` over `state.json` | The previous state is back |
+
+## Phase 3
+
+| Feature | What the user does | What the user sees |
+|---|---|---|
+| Notes | Puts `.md` files in `notes/` | The assistant knows their names and first lines |
+| Look-up | Asks something a note answers | It reads that note and answers |
+| Tidy tasks | Adds the same task twice, with or without a period | One entry |
