@@ -51,6 +51,15 @@ class MemoryTests(unittest.TestCase):
         update = '{"add_tasks":["review"], "facts":{"absent":null}}'
         self.assertIsNone(merge_memory(state, update))
 
+    def test_task_matching_preserves_order_and_removal_wins(self):
+        state = '{"tasks": ["  Write Draft...", "Review."]}'
+        update = {
+            "add_tasks": ["write draft", "Review", "  Edit. ", "...", "edit"],
+            "remove_tasks": [" review... "],
+        }
+        self.assertEqual(merge_memory(state, json.dumps(update))["tasks"], ["Write Draft", "Edit"])
+        self.assertIsNone(merge_memory(state, "{}"))
+
     def test_edit_during_a_turn_is_preserved(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "state.json"

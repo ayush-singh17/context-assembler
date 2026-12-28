@@ -39,6 +39,23 @@ def _task_list(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(task, str) for task in value)
 
 
+def _task_name(task: str) -> str:
+    return task.strip().rstrip(". \t\r\n")
+
+
+def _merge_tasks(previous: list[str], update: dict) -> list[str]:
+    if not update.get("add_tasks") and not update.get("remove_tasks"):
+        return previous
+    tasks = {}
+    for task in previous + update.get("add_tasks", []):
+        name = _task_name(task)
+        if name:
+            tasks.setdefault(name.casefold(), name)
+    for task in update.get("remove_tasks", []):
+        tasks.pop(_task_name(task).casefold(), None)
+    return list(tasks.values())
+
+
 def _validate_state(state: object) -> None:
     if not isinstance(state, dict):
         raise ValueError("state.json must contain an object.")
@@ -84,13 +101,7 @@ def merge_memory(state_text: str, output: str) -> dict | None:
     except (ValueError, RecursionError) as error:
         raise RejectedUpdate(str(error), output) from error
     current = {"tasks": [], "preferences": {}, "decisions": {}, "facts": {}, **state}
-    tasks = dict.fromkeys(current["tasks"])
-    for task in update.get("add_tasks", []):
-        tasks[task] = None
-    for task in update.get("remove_tasks", []):
-        tasks.pop(task, None)
-
-    merged = {**current, "tasks": list(tasks)}
+    merged = {**current, "tasks": _merge_tasks(current["tasks"], update)}
     for name in SECTIONS:
         section = current[name].copy()
         for key, value in update.get(name, {}).items():

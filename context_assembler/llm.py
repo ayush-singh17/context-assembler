@@ -1,6 +1,7 @@
 import json
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from http.client import HTTPException
 from itertools import count
 from urllib.error import HTTPError
@@ -14,12 +15,36 @@ class ReplyError(Exception):
     pass
 
 
-def _ollama_text(body: bytes) -> str:
+@dataclass
+class ToolRequest:
+    content: str
+    calls: list[dict]
+
+
+Provider = Callable[[Prompt], str | ToolRequest]
+
+
+def _ollama_response(body: bytes, allow_tools: bool) -> str | ToolRequest:
     try:
         message = json.loads(body)["choices"][0]["message"]
-        text = message["content"]
-        if message.get("role", "assistant") != "assistant":
+        if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
             raise ReplyError("Ollama returned an unexpected message role.")
+        text = message.get("content")
+        if text is None:
+            text = ""
+        calls = message.get("tool_calls")
+        if calls:
+            if not allow_tools:
+                raise ReplyError("Ollama requested a tool when none was available.")
+            if not isinstance(calls, list) or not isinstance(text, str):
+                raise ReplyError("Ollama returned an invalid tool request.")
+            for call in calls:
+                if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                    raise ReplyError("Ollama returned an invalid tool call.")
+                function = call["function"]
+                if not isinstance(function.get("arguments"), str):
+                    function["arguments"] = json.dumps(function.get("arguments"))
+            return ToolRequest(text, calls)
         if not isinstance(text, str) or not text.strip():
             raise ReplyError("Ollama returned no usable text.")
         text.encode("utf-8")
@@ -28,12 +53,12 @@ def _ollama_text(body: bytes) -> str:
         raise ReplyError("Ollama returned an invalid chat response.") from error
 
 
-def _ollama_llm() -> Callable[[Prompt], str]:
+def _ollama_llm() -> Provider:
     base_url = os.getenv("CA_OLLAMA_URL", "http://localhost:11434").rstrip("/")
     model = os.getenv("CA_MODEL", "llama3.1:8b")
     opener = build_opener(ProxyHandler({}))
 
-    def ollama_reply(prompt: Prompt) -> str:
+    def ollama_reply(prompt: Prompt) -> str | ToolRequest:
         system = {"role": "system", "content": prompt["system"]}
         payload = {
             "model": model,
@@ -46,6 +71,8 @@ def _ollama_llm() -> Callable[[Prompt], str]:
                 "type": "json_schema",
                 "json_schema": {"name": "memory_update", "schema": UPDATE_SCHEMA},
             }
+        elif prompt.get("tools"):
+            payload["tools"] = prompt["tools"]
         if not base_url.startswith(("http://", "https://")):
             raise ReplyError("Ollama needs an HTTP or HTTPS URL. Check CA_OLLAMA_URL.")
         try:
@@ -56,7 +83,7 @@ def _ollama_llm() -> Callable[[Prompt], str]:
                 method="POST",
             )
             with opener.open(request, timeout=120) as response:
-                return _ollama_text(response.read())
+                return _ollama_response(response.read(), "tools" in payload)
         except HTTPError as error:
             raise ReplyError(
                 f"Ollama returned HTTP {error.code}. Check CA_MODEL and CA_OLLAMA_URL."
@@ -87,7 +114,7 @@ def _error_reason(error: Exception, key: str) -> str:
     return reason[:160] or "No response from Anthropic. Try again."
 
 
-def create_llm() -> Callable[[Prompt], str]:
+def create_llm() -> Provider:
     mode = os.getenv("CA_LLM")
     if mode == "ollama":
         return _ollama_llm()
