@@ -186,7 +186,7 @@ def local_model(tmp):
 
 
 def memory_run(tmp, lines, updates, state=None, fresh=True):
-    chats, extracts, queue = [], [], list(updates)
+    chats, extracts, queue, bodies = [], [], list(updates), []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -194,6 +194,7 @@ def memory_run(tmp, lines, updates, state=None, fresh=True):
             status, content = 200, "OK"
             if body["messages"][0]["content"].startswith("<extractor_role>"):
                 extracts.append(body["messages"])
+                bodies.append(body)
                 item = queue.pop(0) if queue else {}
                 if item is None:
                     status = 500
@@ -234,7 +235,7 @@ def memory_run(tmp, lines, updates, state=None, fresh=True):
         saved = json.loads(raw or "{}")
     except ValueError:
         saved = {}
-    return {"code": code, "out": out, "chats": chats, "extracts": extracts, "raw": raw, "state": saved, "path": path}
+    return {"bodies": bodies, "code": code, "out": out, "chats": chats, "extracts": extracts, "raw": raw, "state": saved, "path": path}
 
 
 def memory(tmp):
@@ -294,6 +295,18 @@ def memory_guards(tmp):
               got["code"] == 0 and got["raw"] == start and "Traceback" not in got["out"], got["raw"])
 
 
+def structured_output(tmp):
+    got = memory_run(tmp, ["a"], ["Here is the JSON: zebra"])
+    body = got["bodies"][0] if got["bodies"] else {}
+    shape = body.get("response_format", {}).get("json_schema", {}).get("schema", {})
+    check("ollama extractor is forced into the memory schema at temperature 0",
+          body.get("temperature") == 0 and body.get("response_format", {}).get("type") == "json_schema"
+          and shape.get("additionalProperties") is False
+          and set(shape.get("properties", {})) == {"add_tasks", "remove_tasks", "preferences", "decisions", "facts"},
+          json.dumps(body.get("response_format"))[:400])
+    check("a rejected update shows what the model returned", "zebra" in got["out"], got["out"][-400:])
+
+
 def repo_rules():
     files = [p for p in ROOT.rglob("*") if p.is_file() and not SKIP & set(p.relative_to(ROOT).parts)]
     comments, secrets = [], []
@@ -329,6 +342,7 @@ with tempfile.TemporaryDirectory() as folder:
     local_model(Path(folder))
     memory(Path(folder))
     memory_guards(Path(folder))
+    structured_output(Path(folder))
 repo_rules()
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
