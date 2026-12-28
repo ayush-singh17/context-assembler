@@ -10,7 +10,7 @@ Fake mode uses only the Python standard library. It needs no API key or network 
 CA_LLM=fake python -m context_assembler
 ```
 
-Enter one message per line. Fake mode replies with `FAKE_REPLY 1`, then `FAKE_REPLY 2`, and so on. Blank lines are ignored. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit.
+Enter one message per line. Fake mode replies with `FAKE_REPLY 1`, then `FAKE_REPLY 2`, and so on. Blank lines are ignored. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit. Ctrl-C exits with code 130, even while waiting for a reply.
 
 ## Inspect the context
 
@@ -43,3 +43,5 @@ python -m context_assembler
 ```
 
 Only `CA_LLM=fake` selects offline mode. Any other value, including leaving it unset, sends the assembled context to Anthropic using `claude-haiku-5-5`. API charges may apply.
+
+If a request fails, the chat prints a one-line error and waits for your next message. You can retry by typing the message again. The failed request appears in the prompt log if enabled, but only successful exchanges enter the conversation history.

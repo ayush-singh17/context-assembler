@@ -5,6 +5,26 @@ from itertools import count
 from .context_builder import Prompt
 
 
+class ReplyError(Exception):
+    pass
+
+
+def _error_reason(error: Exception, key: str) -> str:
+    status = getattr(error, "status_code", None)
+    if status == 401:
+        return "Authentication failed. Check ANTHROPIC_API_KEY."
+    if status == 403:
+        return "Access denied. Check your model permissions."
+    if status == 429:
+        return "Rate limit reached. Wait before retrying."
+    if status is not None and status >= 500:
+        return "Anthropic is temporarily unavailable. Try again later."
+
+    message = getattr(error, "api_message", None) or str(error)
+    reason = " ".join(str(message).replace(key, "[redacted]").split())
+    return reason[:160] or "No response from Anthropic. Try again."
+
+
 def create_llm() -> Callable[[Prompt], str]:
     if os.getenv("CA_LLM") == "fake":
         replies = count(1)
@@ -32,13 +52,12 @@ def create_llm() -> Callable[[Prompt], str]:
             response = client.messages.create(
                 model="claude-haiku-5-5", max_tokens=1024, **prompt
             )
-        except anthropic.APIError as error:
-            raise RuntimeError(
-                f"Anthropic request failed ({type(error).__name__})."
-            ) from error
+        except (anthropic.APIError, OSError) as error:
+            reason = _error_reason(error, key)
+            raise ReplyError(f"Anthropic request failed — {reason}") from error
         text = "".join(block.text for block in response.content if block.type == "text")
         if not text:
-            raise RuntimeError("Anthropic returned no text.")
+            raise ReplyError("Anthropic returned no text. Try again.")
         return text
 
     return anthropic_reply
