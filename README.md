@@ -1,6 +1,6 @@
 # Context Assembler
 
-Phase 1 of Living Project Memory is a Python 3.11+ terminal chat. Run the commands below from the repository root.
+Phase 2 of Living Project Memory is a Python 3.11+ terminal chat that saves tasks, preferences, decisions and facts between sessions. Run the commands below from the repository root.
 
 Enter one message per line. Blank lines are ignored. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit. Ctrl-C exits with code 130, even while waiting for a reply.
 
@@ -31,7 +31,7 @@ Fake mode uses only the Python standard library. It needs no API key or network 
 CA_LLM=fake python -m context_assembler
 ```
 
-Fake mode replies with `FAKE_REPLY 1`, then `FAKE_REPLY 2`, and so on.
+Fake mode replies with `FAKE_REPLY 1`, then `FAKE_REPLY 2`, and so on. Its extractor always returns `{}`, leaving the state file and reply counter unchanged.
 
 ## Chat with Anthropic
 
@@ -42,17 +42,59 @@ python -m pip install -r requirements.txt
 CA_LLM=anthropic python -m context_assembler
 ```
 
-Leaving `CA_LLM` unset or setting it to any value other than `fake` or `ollama` selects Anthropic. This sends the assembled context to `claude-haiku-5-5`. API charges may apply.
+Leaving `CA_LLM` unset or setting it to any value other than `fake` or `ollama` selects Anthropic. This sends the assembled context to `claude-haiku-5-5`. Each successful chat reply triggers a second API call for memory extraction. Both calls may incur charges.
+
+## Save and change memory
+
+Try this with Ollama or Anthropic. Enter each line separately.
+
+```text
+I prefer short answers. We chose SQLite. Add a task to write the migration.
+We switched to PostgreSQL. Remove the task to write the migration.
+/exit
+```
+
+Inspect `state.json`, then start the chat again and ask which database you chose. The chat assistant can only talk. It should mention project details only when asked or clearly relevant. The CLI handles saving after the reply, so a conversational acknowledgement cannot confirm a write. The last six exchanges stay in memory for this session. Only the saved state carries over to the next session.
+
+After printing each successful reply, the CLI calls the same model with a separate `<extractor_role>` prompt. One user message contains three XML blocks, `<current_state>`, `<user_message>` and `<assistant_reply>`. Each block's text is escaped. The extractor sees no earlier messages and is instructed to record only what the user explicitly said.
+
+Only Ollama extraction requests set temperature to zero and send a JSON Schema in `response_format`. The schema restricts output to the five optional fields below. The CLI still validates every update from every provider.
+
+The extractor returns a JSON object, optionally inside a code fence. All fields are optional. For example, a change of database and a completed task might produce this update.
+
+```json
+{
+  "decisions": {"database": "PostgreSQL"},
+  "remove_tasks": ["write the migration"]
+}
+```
+
+| Update field | Effect on saved state |
+| --- | --- |
+| `add_tasks` | Append new task strings to `tasks` once, preserving order. |
+| `remove_tasks` | Remove exact task names. Removal wins if both lists contain the same task. |
+| `preferences`, `decisions`, `facts` | Set or replace a string by key. Use `null` to delete that key. |
+
+The CLI validates the entire update before merging it. Unknown fields in an update invalidate it. Existing custom fields in the file are preserved. The model decides which details to record, so review the file if accuracy matters.
+
+## State files and recovery
+
+- `CA_STATE_PATH` selects the state file. The default is `./state.json`. A missing file is treated as `{}` until the first real change.
+- Invalid JSON stops the chat with a file error. A valid JSON file with an unexpected shape produces a warning and stays untouched. The state must be an object. When present, `tasks` must contain unique strings and the three named sections must be objects with string values.
+- An empty or redundant update writes nothing. On a change, the CLI copies the previous file to the same path with `.bak` appended, then atomically replaces the state file. It skips the save if the file changed during the turn.
+- If the chat request fails, the CLI skips that turn. If extraction fails or the update is invalid, the CLI warns and keeps the successful exchange in chat history. For rejected updates, the warning includes the first 80 characters of model output on one line. This preview can contain project data.
+
+To undo the last save, quit the chat and copy the backup over the state file. With the default path, run `cp state.json.bak state.json`. A backup exists only after an existing file has been updated. Keep custom paths and backups private.
 
 ## Inspect the context
 
-Before each call, `ContextBuilder` builds three XML blocks in order. It escapes the text inside every block.
+Before each chat call, `ContextBuilder` builds three XML blocks in order. It uses the same escaping for chat and extraction.
 
 | Block | Contents |
 | --- | --- |
 | `<role>` | Instructions for the project assistant |
 | `<current_state>` | The JSON read from `./state.json` or the path in `CA_STATE_PATH`. A missing file gives `{}`. Invalid JSON stops the chat. |
-| `<memory_snippets>` | Empty in Phase 1 |
+| `<memory_snippets>` | Reserved for future retrieval |
 
 The messages list contains up to six completed user/assistant pairs followed by the new message. History resets when the process exits.
 
@@ -63,6 +105,15 @@ printf 'Hello\nWhat did I just say?\n/exit\n' | CA_LLM=fake CA_PROMPT_LOG=prompt
 cat prompts.jsonl
 ```
 
-Logging is off by default. Each call appends one JSON line. The log includes state and conversation text, so keep it private.
+Logging is off by default. Each attempted call appends one JSON line with `system` and `messages`. Extractor calls also have `"kind": "extract"`. The example produces four lines. The log includes state and conversation text, so keep it private.
 
-If a request fails, the chat prints a one-line error and waits for your next message. You can retry by typing the message again. The failed request appears in the prompt log if enabled, but only successful exchanges enter the conversation history.
+## Run the checks
+
+Both commands run without an API key or a running Ollama instance.
+
+```sh
+python -m unittest discover -s tests
+python judge/check.py
+```
+
+To exercise memory extraction and recall after a restart with a running Ollama model, run `python judge/real_test.py`. It uses a temporary state file.
