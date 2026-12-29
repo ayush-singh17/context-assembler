@@ -1,17 +1,23 @@
 # Context Assembler
 
-Phase 4 of Living Project Memory is a Python 3.11+ terminal chat that saves tasks, preferences, decisions and facts between sessions. It limits the context sent on each turn and lets you inspect the exact chat request. In Ollama mode it can select a local Markdown note to help answer a question. Run the commands below from the repository root.
+Built with the help of AI tools.
 
-Enter one message per line. Blank lines are ignored. Type `/inspect` to examine the last chat request. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit. Ctrl-C exits with code 130, even while waiting for a reply.
+**Living Project Memory** is a Python 3.11+ terminal chat for learning context engineering. A simple way to see it in action is to tell the assistant you've switched from SQLite to Postgres, restart the chat and ask which database you're using.
+
+[`ContextBuilder`](context_assembler/context_builder.py) assembles each chat request from saved project state, recent conversation and, in Ollama mode, an optional Markdown note. After a successful reply, a separate model call proposes changes to tasks, preferences, decisions and facts. Python validates the changes before writing them to `state.json`.
+
+[Run locally](#chat-locally-with-ollama) · [How the project evolved](#how-the-project-evolved) · [Results and limitations](#results-and-limitations) · [Inspect a request](#inspect-a-chat-request)
 
 ## Chat locally with Ollama
 
-This mode needs no API key or extra Python packages. Install [Ollama](https://ollama.com/download) and open the app, or run `ollama serve` in a separate terminal. Download the default model once, then start the chat.
+This mode needs no API key or extra Python packages. Install [Ollama](https://ollama.com/download) and open the app, or run `ollama serve` in a separate terminal. Run the commands below from the repository root. You can also [try the CLI without a model](#try-the-cli-without-a-model).
 
 ```sh
 ollama pull llama3.1:8b
 CA_LLM=ollama python -m context_assembler
 ```
+
+Enter one message per line. Blank lines are ignored. Type `/inspect` to examine the last chat request. Type `/exit` or send EOF (Ctrl-D on macOS and Linux) to quit. Ctrl-C exits with code 130, even while waiting for a reply.
 
 If you already have a model, run `ollama list` and set `CA_MODEL` to its name. The following command shows the defaults explicitly.
 
@@ -22,6 +28,47 @@ CA_LLM=ollama CA_MODEL=llama3.1:8b CA_OLLAMA_URL=http://localhost:11434 python -
 Set `CA_OLLAMA_URL` to the server's base URL without `/v1`. The CLI posts to `/v1/chat/completions` with the system prompt first, followed by the conversation messages. The server receives your project state and recent chat, so use a server you trust.
 
 If the server is unreachable, start Ollama or check the URL. If the model is missing, pull it or choose an installed model. You can resend the message in the same chat.
+
+## How the project evolved
+
+### Phase 1 — Keeping the chat running
+
+The first version used a shared context builder, a six-turn history and a fake provider for offline tests. The first checks passed. Later checks showed that a single failed API call ended the session and that Ctrl-C printed a traceback.
+
+The chat loop now handles API errors directly. A failed request prints one line, leaves earlier exchanges intact and skips the failed turn. The CLI exits cleanly on Ctrl-C. With no Anthropic key available, Phase 1 added local Ollama support for live tests with `llama3.1:8b`.
+
+### Phase 2 — Saving what the user said
+
+The memory extractor passed the offline checks. In the live test with `llama3.1:8b`, the validator rejected the extractor's output on **5 of the 7 turns shown** because of invalid JSON or unexpected fields. The decision to switch to Postgres was lost, and a finished task stayed on the list. The assistant also claimed it had done things it hadn't.
+
+The extractor prompt now includes examples, and Ollama uses a JSON Schema at temperature zero to constrain the output. Python still applies strict validation to the entire update. The chat prompt now tells the model to reply `Understood.` to updates. The CLI attempts the save **after** printing the reply, so that acknowledgement cannot confirm a write.
+
+The [Phase 2 live test](https://github.com/ayush-singh17/context-assembler/blob/8b04920661bae114dd792664c2ebdac1d2fa2b2a/judge/real_test.py#L44) checked that the finished task was absent at the end. That check could pass even if the task had never been added. In [Phase 3](https://github.com/ayush-singh17/context-assembler/blob/8d954696a495fcb3279826c265840905f7a79d2a/judge/real_test.py#L45-L56), the live test also checked that the task appeared in saved state before removal.
+
+### Phase 3 — Choosing a note before answering
+
+The first design used a native `read_note` tool. The live run passed **7/8** checks, yet the model claimed it had added a task, printed a raw tool call and failed to answer `12 × 7`. The eight checks did not cover the last two failures.
+
+A separate selector call replaced native tool calling. A JSON Schema limits its answer to one visible filename or `null`. When the selector returns a valid filename, Python reads the file and puts its contents in `<retrieved_note>` for that turn. The same chat role answers every question. The [revised live tests](https://github.com/ayush-singh17/context-assembler/blob/d18055a7480f572089cac72539419bacbd27ba32/judge/real_test.py#L55-L66) passed **11/11**, including checks for ordinary questions and leaked tool syntax.
+
+### Phase 4 — Controlling and inspecting context
+
+Phase 4 introduced [separate budgets](#how-the-context-fits) for the role, state, note index, retrieved note and conversation. Chat and extraction see the same trimmed state. Python still applies updates to the full file. With `/inspect`, you can compare what was saved on disk with exactly what the model saw on the last chat call.
+
+## Results and limitations
+
+| Final check | Result | What it exercised |
+| --- | ---: | --- |
+| [Offline checks](judge/check.py) | **76/76** | Request contents, memory updates, error handling, note access, budgets and inspection |
+| [Live Ollama tests](judge/real_test.py) | **12/12** | Updates, recall after restart, ordinary questions, note lookup and a database decision among 300 distracting facts |
+
+Each live result comes from a **single run on one model**, `llama3.1:8b`. The checks changed between phases, so the scores cover different scenarios. The live tests did not measure consistency across repeated runs or other models.
+
+- The false-claim check uses a simple regular expression. It can miss other wording.
+- Repeating `Understood.` for every project update feels robotic.
+- Token counts are estimates. The CLI divides UTF-8 bytes by four and rounds up.
+- A very long reply can push even the latest exchange out of the next prompt. The `<memory_snippets>` block is empty, and there are no rolling summaries.
+- Anthropic mode never produced a real reply. That mode receives the note index but has no note lookup.
 
 ## Look up a project note
 
@@ -64,7 +111,7 @@ python -m pip install -r requirements.txt
 CA_LLM=anthropic python -m context_assembler
 ```
 
-Leaving `CA_LLM` unset or setting it to any value other than `fake` or `ollama` selects Anthropic. This sends the assembled context to `claude-haiku-5-5`. Each successful chat reply triggers a second API call for memory extraction. Both calls may incur charges.
+Leaving `CA_LLM` unset or setting it to any value other than `fake` or `ollama` selects Anthropic. The code requests `claude-haiku-5-5`. Each successful chat reply triggers a second API call for memory extraction. Both calls may incur charges.
 
 ## Save and change memory
 
@@ -76,7 +123,7 @@ We switched to PostgreSQL. Remove the task to write the migration.
 /exit
 ```
 
-Inspect `state.json`, then start the chat again and ask which database you chose. The assistant should answer questions directly and reply to project updates with `Understood.` The CLI handles saving after the reply, so an acknowledgement cannot confirm a write. The last six exchanges stay in memory for this session. Restarting clears the conversation and keeps the files.
+Inspect `state.json`, then start the chat again and ask which database you chose. The assistant should answer from the saved decision. Restarting clears the conversation and keeps the files.
 
 After printing each successful reply, the CLI calls the same model with a separate `<extractor_role>` prompt. One user message contains three XML blocks, `<current_state>`, `<user_message>` and `<assistant_reply>`. Each block's text is escaped. The extractor sees no earlier messages and is instructed to record only what the user explicitly said.
 
@@ -150,11 +197,12 @@ Logging is off by default. Each attempted request appends one JSON line with `sy
 
 ## Run the checks
 
-Both commands run without an API key or a running Ollama instance.
+Run the unit tests from the repository root.
 
 ```sh
 python -m unittest discover -s tests
-python judge/check.py
 ```
 
-To exercise memory extraction, recall after a restart, note lookup and inspection with 300 distracting facts, run `python judge/real_test.py` with Ollama running. It uses temporary state, notes and inspection files.
+Then run the [offline checks](judge/check.py) with Python. Neither the unit tests nor the offline checks need an API key or a running Ollama instance.
+
+Start Ollama, then run the [live tests](judge/real_test.py) with Python. They use temporary state, notes and inspection files to exercise memory extraction, recall after a restart, note lookup and inspection with 300 distracting facts.
